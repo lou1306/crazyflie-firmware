@@ -30,6 +30,38 @@
 #include <stdint.h>
 
 #include "estimator.h"
+#include "stm32f4xx_hash.h"
+
+static inline void hashDigestAddUint32(HASH_MsgDigest *d, uint32_t v)
+{
+    uint64_t sum = (uint64_t)d->Data[0] + v;
+    d->Data[0] = (uint32_t)sum;
+    uint32_t c = (uint32_t)(sum >> 32);
+    for (int i = 1; i < 8 && c; i++)
+    {
+        sum = (uint64_t)d->Data[i] + c;
+        d->Data[i] = (uint32_t)sum;
+        c = (uint32_t)(sum >> 32);
+    }
+}
+
+static inline void hashDigestAddInt32(HASH_MsgDigest *d, int32_t v)
+{
+    if (v >= 0)
+    {
+        hashDigestAddUint32(d, (uint32_t)v);
+    }
+    else
+    {
+        uint32_t borrow = (uint32_t)(-(int64_t)v);
+        for (int i = 0; i < 8 && borrow; i++)
+        {
+            uint32_t orig = d->Data[i];
+            d->Data[i] -= borrow;
+            borrow = (orig < borrow) ? 1 : 0;
+        }
+    }
+}
 
 /**
  * Initialize the stabilizer subsystem and launch the stabilizer loop task.
