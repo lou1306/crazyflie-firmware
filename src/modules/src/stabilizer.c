@@ -26,6 +26,8 @@
 #define DEBUG_MODULE "STAB"
 
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -56,6 +58,11 @@
 #include "statsCnt.h"
 #include "static_mem.h"
 #include "rateSupervisor.h"
+
+#include "storage.h"
+#include "app_channel.h"
+#include "privrv_uplink.h"
+#include "privrv_config.h"
 
 static bool isInit;
 
@@ -172,6 +179,21 @@ static void compressSetpoint()
   setpointCompressed.az = setpoint.acceleration.z * 1000.0f;
 }
 
+
+// privrv uplink, see doc/protocols.md. The two seeds and the device id come from privrv_config.h,
+// which `privrv seed` generates at enrollment and which never leaves the build machine.
+#define PRV_CHANNELS 5
+#define PRV_TIMEFRAME 8
+#define PRV_ROUND_MS 100
+#define PRV_TASK_PRI 1
+#define PRV_TASK_STACKSIZE (8 * configMINIMAL_STACK_SIZE)
+
+static prv_device prvDevice;
+static uint32_t prvEpoch = 0;
+static uint32_t prvCounter = 0;
+static void prvTask(void* param);
+STATIC_MEM_TASK_ALLOC(prvTask, PRV_TASK_STACKSIZE);
+
 void stabilizerInit(StateEstimatorType estimator)
 {
   if(isInit)
@@ -186,8 +208,12 @@ void stabilizerInit(StateEstimatorType estimator)
   estimatorType = stateEstimatorGetType();
   controllerType = controllerGetType();
 
-  STATIC_MEM_TASK_CREATE(stabilizerTask, stabilizerTask, STABILIZER_TASK_NAME, NULL, STABILIZER_TASK_PRI);
+  // Enables TRNG -- we may need it later
+  RCC_AHB2PeriphClockCmd(RCC_AHB2Periph_RNG, ENABLE);
 
+
+  STATIC_MEM_TASK_CREATE(stabilizerTask, stabilizerTask, STABILIZER_TASK_NAME, NULL, STABILIZER_TASK_PRI);
+  STATIC_MEM_TASK_CREATE(prvTask, prvTask, "PRV", NULL, PRV_TASK_PRI);
   isInit = true;
 }
 
@@ -868,3 +894,101 @@ LOG_ADD(LOG_INT32, m3req, &motorThrustBatCompUncapped.motors.m3)
  */
 LOG_ADD(LOG_INT32, m4req, &motorThrustBatCompUncapped.motors.m4)
 LOG_GROUP_STOP(motor)
+
+// Readings in the fixed point units of privrv's pose schema: pitch and yaw in centidegrees, with
+// yaw in [0, 36000), and the position in mm. The stabilizer task updates the state concurrently,
+// so the copy happens in a critical section.
+static void prvSample(int32_t v[PRV_CHANNELS]) {
+  taskENTER_CRITICAL();
+  float pitch = state.attitude.pitch, yawDeg = state.attitude.yaw;
+  float x = state.position.x, y = state.position.y, z = state.position.z;
+  taskEXIT_CRITICAL();
+  int32_t yaw = (int32_t)lroundf(yawDeg * 100.0f) % 36000;
+  if (yaw < 0) {
+    yaw += 36000;
+  }
+  v[0] = prv_clamp((int32_t)lroundf(pitch * 100.0f), -9000, 9000);
+  v[1] = prv_clamp(yaw, 0, 35999);
+  v[2] = prv_clamp((int32_t)lroundf(x * 1000.0f), -32767, 32767);
+  v[3] = prv_clamp((int32_t)lroundf(y * 1000.0f), -32767, 32767);
+  v[4] = prv_clamp((int32_t)lroundf(z * 1000.0f), 0, 32767);
+}
+
+// A round index must never repeat for a seed, so every boot starts a new epoch that the drone
+// counts itself in persistent storage. The ground station must not be able to set it.
+static bool prvStart(void) {
+  uint32_t epoch = 0;
+  size_t got = storageFetch("prvEpoch", &epoch, sizeof(epoch));
+  DEBUG_PRINT("PRV: stored epoch %lu (%u bytes read)\n", (unsigned long)epoch, (unsigned)got);
+  epoch += 1;
+  if (!storageStore("prvEpoch", &epoch, sizeof(epoch))) {
+    return false;
+  }
+  uint32_t check = 0;
+  size_t back = storageFetch("prvEpoch", &check, sizeof(check));
+  DEBUG_PRINT("PRV: wrote epoch %lu, read back %lu (%u bytes)\n", (unsigned long)epoch, (unsigned long)check, (unsigned)back);
+  prvEpoch = epoch;
+  return prv_init(&prvDevice, PRIVRV_SEED, PRIVRV_SEED_E, PRIVRV_DEVICE_ID, PRV_CHANNELS, PRV_TIMEFRAME) == 0;
+}
+
+// Sends a record as app channel frames. A full TX queue drops the frame, and the ground station
+// then drops the round, which the monitors tolerate.
+static void prvSend(uint8_t type, uint32_t counter, const uint8_t *record, size_t len) {
+  uint8_t frame[PRV_FRAME_LEN];
+  for (size_t i = 0; i < PRV_FRAMES(len); i++) {
+    size_t n = prv_frame(type, counter, record, len, i, frame);
+    appchannelSendDataPacket(frame, n);
+  }
+}
+
+// One round: sample, mask, authenticate, send. Two frames per round with five channels, and four
+// more when the round closes a timeframe.
+static void prvRound(uint32_t now) {
+  int32_t v[PRV_CHANNELS];
+  uint8_t packet[PRV_PACKET_LEN(PRV_CHANNELS)];
+  uint8_t record[PRV_ROUND_RECORD_LEN(PRV_CHANNELS)];
+  prv_stream_tag st;
+  int closes = 0;
+  prvSample(v);
+  uint64_t round = ((uint64_t)prvEpoch << 32) | prvCounter;
+  if (prv_encode(&prvDevice, round, now, v, packet, sizeof(packet), &st, &closes) == 0) {
+    return;  // the round is not after the last one, which would reuse its masks
+  }
+  // The round record drops the 16 byte packet header of privrv, which the ground station knows.
+  record[0] = (uint8_t)prvCounter;
+  record[1] = (uint8_t)(prvCounter >> 8);
+  memcpy(record + 2, packet + 16, sizeof(record) - 2);
+  prvSend(PRV_TYPE_ROUND, prvCounter, record, sizeof(record));
+  if (closes) {
+    // The stream tag record replaces the device and timeframe of the privrv stream tag, which the
+    // ground station knows, by the epoch and counter of the closing round.
+    uint8_t wire[PRV_STREAM_TAG_LEN];
+    uint8_t tag[PRV_TAG_RECORD_LEN];
+    prv_stream_tag_bytes(&st, wire);
+    for (int i = 0; i < 4; i++) {
+      tag[i] = (uint8_t)(prvEpoch >> (8 * i));
+      tag[4 + i] = (uint8_t)(prvCounter >> (8 * i));
+    }
+    memcpy(tag + 8, wire + 10, sizeof(tag) - 8);  // close | anchor | tag
+    prvSend(PRV_TYPE_STREAM_TAG, prvCounter, tag, sizeof(tag));
+  }
+  prvCounter++;
+}
+
+static void prvTask(void* param) {
+  systemWaitStart();
+  DEBUG_PRINT("PRV: task started\n");
+  while (!prvStart()) {
+    DEBUG_PRINT("PRV: start failed (epoch storage or prv_init), retrying\n");
+    vTaskDelay(M2T(1000));
+  }
+  DEBUG_PRINT("PRV: epoch %lu, stack free %u words\n", (unsigned long)prvEpoch, (unsigned)uxTaskGetStackHighWaterMark(NULL));
+  TickType_t last = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&last, M2T(PRV_ROUND_MS));
+    prvRound(T2M(xTaskGetTickCount()));
+    // if (prvCounter % 50 == 0) {
+    //   DEBUG_PRINT("PRV: round %lu, stack free %u words\n", (unsigned long)prvCounter, (unsigned)uxTaskGetStackHighWaterMark(NULL));
+    // }
+  }
+}
