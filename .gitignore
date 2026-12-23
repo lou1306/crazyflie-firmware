@@ -50,3 +50,6 @@ build/
 *.elf
 
 tools/dependency/web/data.js
+
+# Per-drone privrv enrollment data: holds the secret seeds, never commit
+/src/modules/interface/privrv_config.h*
