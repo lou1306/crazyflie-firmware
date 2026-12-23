@@ -188,6 +188,13 @@ static void compressSetpoint()
 #define PRV_TASK_PRI 1
 #define PRV_TASK_STACKSIZE (8 * configMINIMAL_STACK_SIZE)
 
+// The first epoch a drone may use, from privrv_config.h. A boot starts at the stored epoch plus
+// one, but never below this floor, so building every drone with the same floor above all their
+// stored epochs puts them in the same epoch. The floor only raises an epoch, never lowers it.
+#ifndef PRIVRV_EPOCH_FLOOR
+#define PRIVRV_EPOCH_FLOOR 0
+#endif
+
 static prv_device prvDevice;
 static uint32_t prvEpoch = 0;
 static uint32_t prvCounter = 0;
@@ -921,6 +928,9 @@ static bool prvStart(void) {
   size_t got = storageFetch("prvEpoch", &epoch, sizeof(epoch));
   DEBUG_PRINT("PRV: stored epoch %lu (%u bytes read)\n", (unsigned long)epoch, (unsigned)got);
   epoch += 1;
+  if (epoch < PRIVRV_EPOCH_FLOOR) {
+    epoch = PRIVRV_EPOCH_FLOOR;
+  }
   if (!storageStore("prvEpoch", &epoch, sizeof(epoch))) {
     return false;
   }
